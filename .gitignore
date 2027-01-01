@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.idea/
+.vscode/
+.agent-inbox-worktrees/
+.baton-worktrees/
