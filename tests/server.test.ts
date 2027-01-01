@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -8,6 +9,16 @@ import { normalizeNotionId } from '../src/server/adapters/notion.js';
 import { createApp } from '../src/server/app.js';
 import { classifySlackMessage } from '../src/server/bots/slack.js';
 import { parseAgyModelsOutput } from '../src/server/capabilities.js';
+import {
+  buildBrowserOpenCommand,
+  formatHttpUrl,
+  isPortAvailable,
+  parseCliArgs,
+  probeExistingBaton,
+  readPackageVersion,
+  resolveListenPort,
+  shouldAutoOpenBrowser,
+} from '../src/server/cli.js';
 import { InboxDatabase } from '../src/server/db.js';
 import {
   hydrateDesktopDeliverable,
@@ -1345,5 +1356,256 @@ describe('Baton v0.2 — Multi-Agent Orchestrator, Notion REST & Slack Bot', () 
     });
     assert.equal(delDir.status, 200);
     assert.equal(fs.existsSync(path.join(projDir, 'docs')), false);
+  });
+
+  it('parses CLI flags, version metadata, and browser auto-open rules safely', () => {
+    const defaults = parseCliArgs([], {});
+    assert.equal(defaults.port, 3456);
+    assert.equal(defaults.portExplicit, false);
+    assert.equal(defaults.host, '127.0.0.1');
+    assert.equal(defaults.openFlag, 'auto');
+    assert.equal(defaults.help, false);
+    assert.equal(defaults.version, false);
+
+    const fromEnv = parseCliArgs([], { PORT: '4000' });
+    assert.equal(fromEnv.port, 4000);
+    assert.equal(fromEnv.portExplicit, true);
+
+    const custom = parseCliArgs(
+      ['-p', '4567', '--host', '0.0.0.0', '--db', '/tmp/a.db', '--no-open'],
+      {},
+    );
+    assert.equal(custom.port, 4567);
+    assert.equal(custom.portExplicit, true);
+    assert.equal(custom.host, '0.0.0.0');
+    assert.equal(custom.dbPath, '/tmp/a.db');
+    assert.equal(custom.openFlag, 'no-open');
+
+    assert.throws(() => parseCliArgs(['--port', '70000'], {}), /Invalid --port/);
+    assert.equal(parseCliArgs(['--help'], {}).help, true);
+    assert.equal(parseCliArgs(['-v'], {}).version, true);
+
+    assert.equal(
+      shouldAutoOpenBrowser({ host: '127.0.0.1', openFlag: 'auto', env: {}, platform: 'darwin' }),
+      true,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({
+        host: '127.0.0.1',
+        openFlag: 'no-open',
+        env: {},
+        platform: 'darwin',
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({
+        host: '127.0.0.1',
+        openFlag: 'auto',
+        env: { BATON_NO_OPEN: '1' },
+        platform: 'darwin',
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({
+        host: '127.0.0.1',
+        openFlag: 'auto',
+        env: { CI: 'true' },
+        platform: 'darwin',
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({
+        host: '127.0.0.1',
+        openFlag: 'auto',
+        env: {},
+        platform: 'linux',
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({
+        host: '127.0.0.1',
+        openFlag: 'auto',
+        env: { DISPLAY: ':0' },
+        platform: 'linux',
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({ host: '0.0.0.0', openFlag: 'auto', env: {}, platform: 'darwin' }),
+      false,
+    );
+    assert.equal(
+      shouldAutoOpenBrowser({ host: '0.0.0.0', openFlag: 'open', env: {}, platform: 'darwin' }),
+      true,
+    );
+
+    assert.equal(formatHttpUrl('0.0.0.0', 3456, { forBrowser: true }), 'http://127.0.0.1:3456');
+    assert.equal(formatHttpUrl('::1', 3456), 'http://[::1]:3456');
+    assert.deepEqual(buildBrowserOpenCommand('http://127.0.0.1:3456', 'darwin'), {
+      command: 'open',
+      args: ['http://127.0.0.1:3456'],
+    });
+    assert.deepEqual(buildBrowserOpenCommand('http://127.0.0.1:3456', 'win32'), {
+      command: 'cmd',
+      args: ['/c', 'start', '', 'http://127.0.0.1:3456'],
+    });
+    assert.deepEqual(buildBrowserOpenCommand('http://127.0.0.1:3456', 'linux'), {
+      command: 'xdg-open',
+      args: ['http://127.0.0.1:3456'],
+    });
+
+    const serverEntryUrl = new URL('../src/server/index.ts', import.meta.url).href;
+    const pkgJson = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { version: string };
+    assert.equal(readPackageVersion(serverEntryUrl, '0.0.0-fallback'), pkgJson.version);
+  });
+
+  it('serves static frontend bundle from an absolute webDistDir outside cwd', async () => {
+    const webDir = path.join(tmpDir, 'dist-web');
+    fs.mkdirSync(path.join(webDir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<!doctype html><html><body>Baton UI</body></html>');
+    fs.writeFileSync(path.join(webDir, 'assets', 'app.js'), 'console.log("baton");');
+    fs.writeFileSync(path.join(webDir, 'icon.svg'), '<svg></svg>');
+
+    const { app } = createApp(db, webDir, { enableLiveIntegrations: false });
+
+    const htmlRes = await app.request('/');
+    assert.equal(htmlRes.status, 200);
+    assert.match(await htmlRes.text(), /Baton UI/);
+
+    const jsRes = await app.request('/assets/app.js');
+    assert.equal(jsRes.status, 200);
+    assert.match(await jsRes.text(), /console\.log\("baton"\)/);
+
+    const iconRes = await app.request('/icon.svg');
+    assert.equal(iconRes.status, 200);
+    assert.match(await iconRes.text(), /<svg>/);
+  });
+
+  it('handles port conflicts via existing Baton detection and automatic fallback', async () => {
+    // 1. Free default port -> ready with no fallback
+    const freeRes = await resolveListenPort({
+      host: '127.0.0.1',
+      requestedPort: 3456,
+      portExplicit: false,
+      checkPort: async () => true,
+      probeBaton: async () => false,
+    });
+    assert.deepEqual(freeRes, { status: 'ready', port: 3456, fallbackFrom: undefined });
+
+    // 2. Default port busy by another process -> falls back to 3457
+    const fallbackRes = await resolveListenPort({
+      host: '127.0.0.1',
+      requestedPort: 3456,
+      portExplicit: false,
+      checkPort: async (_h, p) => p >= 3457,
+      probeBaton: async () => false,
+    });
+    assert.deepEqual(fallbackRes, { status: 'ready', port: 3457, fallbackFrom: 3456 });
+
+    // 3. Default port busy by another process, 3457 already runs Baton -> reuse 3457
+    const existingRes = await resolveListenPort({
+      host: '127.0.0.1',
+      requestedPort: 3456,
+      portExplicit: false,
+      checkPort: async () => false,
+      probeBaton: async (_h, p) => p === 3457,
+    });
+    assert.deepEqual(existingRes, {
+      status: 'already_running',
+      port: 3457,
+      url: 'http://127.0.0.1:3457',
+      browserUrl: 'http://127.0.0.1:3457',
+    });
+
+    // 4. Explicit --port busy -> fails with actionable error instead of silently switching
+    await assert.rejects(
+      () =>
+        resolveListenPort({
+          host: '127.0.0.1',
+          requestedPort: 4567,
+          portExplicit: true,
+          checkPort: async () => false,
+          probeBaton: async () => false,
+        }),
+      /Port 4567 is already in use/,
+    );
+    await assert.rejects(
+      () =>
+        resolveListenPort({
+          host: '127.0.0.1',
+          requestedPort: 4567,
+          portExplicit: true,
+          checkPort: async () => false,
+          probeBaton: async () => true,
+        }),
+      /running Baton instance/,
+    );
+
+    // 5. Exhausted fallback range -> fails clearly
+    await assert.rejects(
+      () =>
+        resolveListenPort({
+          host: '127.0.0.1',
+          requestedPort: 3456,
+          portExplicit: false,
+          maxAttempts: 3,
+          checkPort: async () => false,
+          probeBaton: async () => false,
+        }),
+      /Ports 3456-3458 are all in use/,
+    );
+
+    // 6. Real local socket busy detection via net.createServer
+    const blocker = net.createServer();
+    try {
+      await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
+      const addr = blocker.address();
+      assert.ok(addr && typeof addr === 'object');
+      assert.equal(await isPortAvailable('127.0.0.1', addr.port), false);
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+
+    // 7. Probe logic against real auth-protected Baton app, legacy Baton, and non-Baton services
+    const { app } = createApp(db, undefined, {
+      apiToken: 'probe-secret',
+      enableLiveIntegrations: false,
+    });
+    const batonFetch: typeof fetch = (input, init) =>
+      Promise.resolve(app.request(String(input), init));
+    assert.equal(await probeExistingBaton('127.0.0.1', 3456, 800, batonFetch), true);
+
+    const legacyFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/status')) {
+        return new Response(JSON.stringify({ authRequired: false, authenticated: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, runtime: { engines: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    assert.equal(await probeExistingBaton('127.0.0.1', 3456, 800, legacyFetch), true);
+
+    const nonBatonFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    assert.equal(await probeExistingBaton('127.0.0.1', 3456, 800, nonBatonFetch), false);
+
+    const failingFetch: typeof fetch = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    assert.equal(await probeExistingBaton('127.0.0.1', 3456, 800, failingFetch), false);
   });
 });

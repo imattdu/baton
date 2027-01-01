@@ -18,14 +18,18 @@
 环境要求：**Node.js >= 22.5**（无需安装 Python、Docker 或外置数据库）。
 
 ```bash
-git clone https://github.com/imattdu/baton.git
-cd baton
-npm install
-npm run build
-npm start
+# 免安装直接启动
+npx @imattdu/baton
 ```
 
-启动后在浏览器打开 **`http://127.0.0.1:3456`** 即可使用：
+如果你会长期使用，建议全局安装，之后在任意目录直接运行 `baton`：
+
+```bash
+npm install -g @imattdu/baton
+baton
+```
+
+启动后会自动在浏览器打开 **`http://127.0.0.1:3456`**（如需关闭自动打开浏览器，可加 `--no-open`）：
 
 - **自动识别本机引擎**：首次启动会自动按顺序探测本机已安装的 `agy` → `claude` → `codex` 并设为默认引擎；如果本机尚未安装任何 AI CLI，会自动使用内置 **`mock` 演示引擎**，让你立刻体验完整的需求创建、选择题拍板、多智能体派工与验收闭环。
 - **开箱即用，不强制依赖 Notion / Slack**：无需任何 API Key 就能把 Baton 当作本地多智能体看板 + 项目文件工作台使用；需要外部集成时，随时在左侧 **「管理 → 集成与 Bot」** 页面一键开启。
@@ -110,20 +114,21 @@ flowchart LR
 
 ```bash
 # 查看命令行帮助
-node dist/server/index.js --help
+baton --help
 
-# 自定义端口与数据库路径
-node dist/server/index.js --port 8080 --db ~/my-baton.db
+# 自定义端口与数据库路径（并不自动打开浏览器）
+baton --port 8080 --db ~/my-baton.db --no-open
 
 # 如需暴露到局域网或反向代理，必须设置访问口令（防未授权调用本机 CLI）
-HOST=0.0.0.0 PORT=3456 BATON_TOKEN=your-strong-secret npm start
+BATON_TOKEN=your-strong-secret baton --host 0.0.0.0 --port 3456
 ```
 
 | 参数 / 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-p, --port` / `PORT` | `3456` | HTTP 与 SSE 监听端口 |
+| `-p, --port` / `PORT` | `3456` | HTTP 与 SSE 监听端口（未显式指定时：若已有 Baton 运行则直接打开现有地址；被其他进程占用则自动顺延） |
 | `--host` / `HOST` | `127.0.0.1` | 绑定地址；非回环地址强制要求配置 `BATON_TOKEN` |
 | `--db` / `BATON_DB` | `~/.config/baton/baton.db` | 本地 SQLite 数据库路径（目录权限 `0700`，文件 `0600`） |
+| `--no-open` / `BATON_NO_OPEN` | 本机启动默认自动打开 | 关闭启动后自动打开浏览器（也可用 `--open` 强制开启） |
 | `BATON_TOKEN` | 空（仅本机监听时免密） | 访问口令（支持 Bearer Token 与 `HttpOnly; SameSite=Strict` Cookie） |
 
 ---
@@ -138,7 +143,19 @@ HOST=0.0.0.0 PORT=3456 BATON_TOKEN=your-strong-secret npm start
 
 ---
 
-## 开发与测试
+## 从源码运行与开发
+
+如果你想修改源码或参与贡献：
+
+```bash
+git clone https://github.com/imattdu/baton.git
+cd baton
+npm install
+npm run build
+npm start
+```
+
+常用开发与校验脚本：
 
 ```bash
 npm run dev:server   # 后端热重载

@@ -1,16 +1,20 @@
 #!/usr/bin/env node
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { serve } from '@hono/node-server';
+import { createAdaptorServer } from '@hono/node-server';
+import { createApp } from './app.js';
+import {
+  formatHttpUrl,
+  isLoopbackHost,
+  openBrowser,
+  parseCliArgs,
+  readPackageVersion,
+  resolveListenPort,
+  resolveWebDistDir,
+  shouldAutoOpenBrowser,
+} from './cli.js';
 import { InboxDatabase } from './db.js';
 import { importLegacyAgyNotifyConfig } from './projects.js';
-import { createApp } from './app.js';
 
-function isLoopbackHost(host: string): boolean {
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-}
-
-const CLI_VERSION = '0.2.0';
+const CLI_VERSION = readPackageVersion(import.meta.url);
 
 function printHelp(): void {
   console.log(`
@@ -18,54 +22,43 @@ Baton v${CLI_VERSION} — Local-First Multi-Agent Async Orchestrator & Workspace
 
 Usage:
   baton [options]
+  npx @imattdu/baton [options]
 
 Options:
-  -p, --port <number>   HTTP server port (default: 3456, or PORT env)
+  -p, --port <number>   HTTP server port (default: 3456, or PORT env; auto-increments if busy)
   --host <address>      Bind host (default: 127.0.0.1, or HOST env)
   --db <path>           SQLite database file path (or BATON_DB env)
+  --open                Force opening browser automatically on startup
+  --no-open             Do not open browser automatically on startup
   -v, --version         Show version number
   -h, --help            Show this help message
 
 Environment:
   BATON_TOKEN           Required access token when binding non-loopback hosts
   BATON_DB              Custom SQLite database path (default: ~/.config/baton/baton.db)
+  BATON_NO_OPEN         Set to 1 to disable opening browser automatically
 `);
 }
 
-function parseArgs(argv: string[]): { port: number; host: string; dbPath?: string } {
-  let port = Number(process.env.PORT || '3456');
-  let host = process.env.HOST || '127.0.0.1';
-  let dbPath =
-    process.env.BATON_DB || process.env.AGENT_RELAY_DB || process.env.AGENT_INBOX_DB || undefined;
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
-      printHelp();
-      process.exit(0);
-    } else if (arg === '--version' || arg === '-v') {
-      console.log(`baton v${CLI_VERSION}`);
-      process.exit(0);
-    } else if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
-      port = Number(argv[i + 1]);
-      i += 1;
-    } else if (arg === '--host' && argv[i + 1]) {
-      host = argv[i + 1];
-      i += 1;
-    } else if (arg === '--db' && argv[i + 1]) {
-      dbPath = argv[i + 1];
-      i += 1;
-    }
-  }
-
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    console.error(`Invalid --port value: ${port} (expected integer 1-65535)`);
-    process.exit(1);
-  }
-  return { port, host, dbPath };
+let parsedArgs;
+try {
+  parsedArgs = parseCliArgs(process.argv.slice(2));
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
 }
 
-const { port, host, dbPath } = parseArgs(process.argv.slice(2));
+if (parsedArgs.help) {
+  printHelp();
+  process.exit(0);
+}
+
+if (parsedArgs.version) {
+  console.log(`baton v${CLI_VERSION}`);
+  process.exit(0);
+}
+
+const { port: requestedPort, portExplicit, host, dbPath, openFlag } = parsedArgs;
 const apiToken =
   (process.env.BATON_TOKEN || process.env.AGENT_RELAY_TOKEN || process.env.AGENT_INBOX_TOKEN)?.trim() ||
   undefined;
@@ -76,43 +69,104 @@ if (!isLoopbackHost(host) && !apiToken) {
   process.exit(1);
 }
 
+let portResolution;
+try {
+  portResolution = await resolveListenPort({
+    host,
+    requestedPort,
+    portExplicit,
+  });
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
+
+if (portResolution.status === 'already_running') {
+  console.log(`\n  Baton is already running at ${portResolution.url}\n`);
+  if (shouldAutoOpenBrowser({ host, openFlag })) {
+    openBrowser(portResolution.browserUrl);
+  }
+  process.exit(0);
+}
+
+const activePort = portResolution.port;
 const db = new InboxDatabase(dbPath);
 const recovered = db.recoverStaleRuns();
 importLegacyAgyNotifyConfig(db);
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const webDistDir = path.resolve(here, '..', '..', 'dist', 'web');
+const webDistDir = resolveWebDistDir(import.meta.url);
 const { app, engine, closeAllStreams, startServices, stopServices, getRuntimeInfo } = createApp(
   db,
   webDistDir,
   { apiToken },
 );
 
-const server = serve({ fetch: app.fetch, port, hostname: host }, async (info) => {
-  const url = `http://${host}:${info.port}`;
-  const runtime = await getRuntimeInfo();
-  const availEngines = runtime.engines
-    .filter((e) => e.available && e.engine !== 'mock')
-    .map((e) => `${e.engine}${e.version ? ` (${e.version})` : ''}`)
-    .join(', ');
+const server = createAdaptorServer({ fetch: app.fetch, hostname: host });
 
-  console.log(`\n  Baton v0.2 running at ${url}`);
-  console.log(`  Database: ${db.dbPath}`);
-  console.log(`  Engines:  ${availEngines || 'mock only'}`);
-  console.log(
-    `  Notion:   ${runtime.source.enabled ? (runtime.source.configured ? 'enabled' : 'missing credentials') : 'disabled'}`,
-  );
-  console.log(
-    `  Slack:    ${runtime.bot.enabled ? (runtime.bot.configured ? 'socket mode starting…' : 'missing tokens') : 'disabled'}`,
-  );
-  if (recovered > 0) {
-    console.log(`  Recovered ${recovered} stale running lock(s) from previous shutdown.`);
+try {
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(activePort, host);
+  });
+} catch (err) {
+  db.close();
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'EADDRINUSE') {
+    console.error(
+      `Port ${activePort} became busy during startup. Please retry or pass --port <number>.`,
+    );
+  } else {
+    console.error(err instanceof Error ? err.message : String(err));
   }
-  console.log('');
+  process.exit(1);
+}
 
-  engine.drainReadyQueue();
-  await startServices();
-});
+const addr = server.address();
+const boundPort = typeof addr === 'object' && addr ? addr.port : activePort;
+const url = formatHttpUrl(host, boundPort);
+const browserUrl = formatHttpUrl(host, boundPort, { forBrowser: true });
+const runtime = await getRuntimeInfo();
+const availEngines = runtime.engines
+  .filter((e) => e.available && e.engine !== 'mock')
+  .map((e) => `${e.engine}${e.version ? ` (${e.version})` : ''}`)
+  .join(', ');
+
+if (portResolution.fallbackFrom !== undefined) {
+  console.log(
+    `\n  Port ${portResolution.fallbackFrom} is in use by another process; using ${boundPort} instead.`,
+  );
+  console.log(`  Baton v${CLI_VERSION} running at ${url}`);
+} else {
+  console.log(`\n  Baton v${CLI_VERSION} running at ${url}`);
+}
+console.log(`  Database: ${db.dbPath}`);
+console.log(`  Engines:  ${availEngines || 'mock only'}`);
+console.log(
+  `  Notion:   ${runtime.source.enabled ? (runtime.source.configured ? 'enabled' : 'missing credentials') : 'disabled'}`,
+);
+console.log(
+  `  Slack:    ${runtime.bot.enabled ? (runtime.bot.configured ? 'socket mode starting…' : 'missing tokens') : 'disabled'}`,
+);
+if (recovered > 0) {
+  console.log(`  Recovered ${recovered} stale running lock(s) from previous shutdown.`);
+}
+console.log('');
+
+if (shouldAutoOpenBrowser({ host, openFlag })) {
+  openBrowser(browserUrl);
+}
+
+engine.drainReadyQueue();
+await startServices();
 
 let shuttingDown = false;
 async function shutdown() {

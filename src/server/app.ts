@@ -320,6 +320,7 @@ export function createApp(
   // --- Auth ---
   app.get('/api/auth/status', (c) => {
     return c.json({
+      app: 'baton',
       authRequired: Boolean(options.apiToken),
       authenticated: isTokenAuthenticated(
         options.apiToken,
@@ -1930,12 +1931,12 @@ export function createApp(
 
   // --- Static Frontend Serving ---
   if (webDistDir && fs.existsSync(webDistDir)) {
-    const relRoot = path.relative(process.cwd(), webDistDir) || '.';
-    app.use('/assets/*', serveStatic({ root: relRoot }));
-    app.use('/icon.svg', serveStatic({ root: relRoot }));
-    app.use('/manifest.webmanifest', serveStatic({ root: relRoot }));
+    const resolvedWebRoot = path.resolve(webDistDir);
+    app.use('/assets/*', serveStatic({ root: resolvedWebRoot }));
+    app.use('/icon.svg', serveStatic({ root: resolvedWebRoot }));
+    app.use('/manifest.webmanifest', serveStatic({ root: resolvedWebRoot }));
     app.get('*', (c) => {
-      const indexPath = path.join(webDistDir, 'index.html');
+      const indexPath = path.join(resolvedWebRoot, 'index.html');
       if (fs.existsSync(indexPath)) {
         return c.html(fs.readFileSync(indexPath, 'utf-8'));
       }
